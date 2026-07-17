@@ -49,6 +49,36 @@ struct Index {
     });
   }
 
+  testPromiseAsyncWait(): void {
+    this.uiStatus = '等待异步结果.....';
+    this.totalTime = 0;
+    const startTime: number = Date.now();
+    console.info('1. 开始创建 Promise');
+
+    new Promise<number>((resolve) => {
+      console.info('2. Promise 执行器开始');
+      // 模拟一个耗时 5 秒的异步 I/O 操作
+      setTimeout(() => {
+        console.info('5. 异步操作完成');
+        resolve(100);
+      }, 5000);
+      console.info('3. Promise 执行器结束');
+    }).then((res: number) => {
+      console.info('6. then 回调执行');
+
+      this.count = res;
+      this.totalTime = Date.now() - startTime;
+      this.uiStatus = '完成';
+    }).catch((error: Error) => {
+      console.error(`Promise 异常：${error.message}`);
+
+      this.totalTime = Date.now() - startTime;
+      this.uiStatus = '失败';
+    });
+
+    console.info('4. testPromiseAsyncWait 函数结束');
+  }
+
   async testTaskPool() {
     this.uiStatus = '计算中.....';
     let end: number = 1000000000;
@@ -105,6 +135,12 @@ struct Index {
           .height(50)
           .onClick(() => {
             this.testPromise();
+          })
+        Button('Promise 异步等待')
+          .width('80%')
+          .height(50)
+          .onClick(() => {
+            this.testPromiseAsyncWait();
           })
         Button('TaskPool 计算')
           .width('80%')
