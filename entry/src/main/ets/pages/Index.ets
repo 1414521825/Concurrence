@@ -1,317 +1,226 @@
 import { ErrorEvent, MessageEvents, taskpool, worker } from '@kit.ArkTS';
-import {
-  ComputeResult,
-  computeSum,
-  computeSumWithTiming
-} from '../concurrent/ComputeTask';
+import { ComputeResult, computeSumWithTiming } from '../concurrent/ComputeTask';
+
+const TEST_ROUNDS: number = 5;
+const COMPUTE_END: number = 100_000_000;
+const WORKER_PATH: string = 'entry/ets/workers/ComputeWorker.ets';
+
+interface RunRecord {
+  round: number;
+  totalTime: number;
+  computeTime: number;
+}
 
 @Entry
 @Component
 struct Index {
-  @State experimentResult: string = '';
-  @State count: number = 0;
-  @State totalTime: number = 0;
-  @State uiStatus: string = '空闲';
-  @State animValue: number = 0;
-  private animTimer: number = -1;
-  private workerInstance: worker.ThreadWorker | null = null;
-
-  aboutToAppear(): void {
-    this.startAnim();
-  }
+  @State status: string = '空闲';
+  @State resultText: string = '请选择一组实验';
+  @State isRunning: boolean = false;
+  private activeWorker: worker.ThreadWorker | null = null;
 
   aboutToDisappear(): void {
-    if (this.workerInstance) {
-      this.workerInstance.terminate();
-      this.workerInstance = null;
+    this.terminateActiveWorker();
+  }
+
+  private terminateActiveWorker(): void {
+    if (!this.activeWorker) {
+      return;
     }
-    if (this.animTimer !== -1) {
-      clearInterval(this.animTimer);
-    }
-  }
-
-  startAnim() {
-    this.animTimer = setInterval(() => {
-      this.animValue ++;
-    }, 50);
-  }
-
-  showParallelResult(
-    name: string,
-    totalTime: number,
-    first: ComputeResult,
-    second: ComputeResult
-  ): void {
-    const overlap: number = Math.max(
-      0,
-      Math.min(first.endTime, second.endTime) -
-      Math.max(first.startTime, second.startTime)
-    );
-
-    this.experimentResult =
-      `${name}\n总耗时：${totalTime}ms\n任务重叠时间：${overlap}ms`;
-  }
-
-  testPromise() {
-    this.uiStatus = '计算中.....';
-    let end: number = 1000000000;
-    let startTime = Date.now();
-
-    new Promise<number>((resolve) => {
-      let sum: number = 0;
-      for (let i = 0; i < end; i ++) {
-        sum += i;
-      }
-      resolve(sum);
-    }).then((sum: number) => {
-      this.totalTime = Date.now() - startTime;
-      this.count = sum;
-      this.uiStatus = '完成';
-    });
-  }
-
-  testPromiseAsyncWait(): void {
-    this.uiStatus = '等待异步结果.....';
-    this.totalTime = 0;
-    const startTime: number = Date.now();
-    console.info('1. 开始创建 Promise');
-
-    new Promise<number>((resolve) => {
-      console.info('2. Promise 执行器开始');
-      // 模拟一个耗时 5 秒的异步 I/O 操作
-      setTimeout(() => {
-        console.info('5. 异步操作完成');
-        resolve(100);
-      }, 5000);
-      console.info('3. Promise 执行器结束');
-    }).then((res: number) => {
-      console.info('6. then 回调执行');
-
-      this.count = res;
-      this.totalTime = Date.now() - startTime;
-      this.uiStatus = '完成';
-    }).catch((error: Error) => {
-      console.error(`Promise 异常：${error.message}`);
-
-      this.totalTime = Date.now() - startTime;
-      this.uiStatus = '失败';
-    });
-
-    console.info('4. testPromiseAsyncWait 函数结束');
-  }
-
-  async testTwoPromises(): Promise<void> {
-    const end: number = 100_000_000;
-    const startTime: number = Date.now();
-
-    // Promise 执行器同步执行，因此第二个 Promise 要等第一个计算结束后才能创建
-    const firstPromise = new Promise<ComputeResult>((resolve) => {
-      resolve(computeSumWithTiming(1, end));
-    });
-    const secondPromise = new Promise<ComputeResult>((resolve) => {
-      resolve(computeSumWithTiming(2, end));
-    });
-    const first: ComputeResult = await firstPromise;
-    const second: ComputeResult = await secondPromise;
-
-    this.showParallelResult(
-      '两个 Promise',
-      Date.now() - startTime,
-      first,
-      second
-    );
-  }
-
-  async testTaskPool() {
-    this.uiStatus = '计算中.....';
-    let end: number = 1000000000;
-    let startTime = Date.now();
 
     try {
-      let task: taskpool.Task = new taskpool.Task(computeSum, end);
-      let res: number = await taskpool.execute(task) as number;
-      this.totalTime = Date.now() - startTime;
-      this.count = res;
-      this.uiStatus = '完成';
-    } catch (e) {
-      console.error('TaskPool error: ' + e);
-      this.uiStatus = '失败';
-    }
-  }
-
-  async testTwoTaskPool(): Promise<void> {
-    const end: number = 100_000_000;
-    const startTime: number = Date.now();
-
-    const firstTask: taskpool.Task = new taskpool.Task(computeSumWithTiming, 1, end);
-    const secondTask: taskpool.Task = new taskpool.Task(computeSumWithTiming, 2, end);
-
-    const firstPromise: Promise<Object> = taskpool.execute(firstTask);
-    const secondPromise: Promise<Object> = taskpool.execute(secondTask);
-
-    const first: ComputeResult = await firstPromise as ComputeResult;
-    const second: ComputeResult = await secondPromise as ComputeResult;
-
-    this.showParallelResult(
-      '两个 TaskPool 任务',
-      Date.now() - startTime,
-      first,
-      second
-    );
-  }
-
-  testWorker() {
-    this.uiStatus = '计算中.....';
-    let end: number = 1000000000;
-    let startTime = Date.now();
-    if (!this.workerInstance) {
-      this.workerInstance = new worker.ThreadWorker('entry/ets/workers/ComputeWorker.ets');
-    }
-
-    this.workerInstance.onmessage = (e: MessageEvents) => {
-      this.totalTime = e.data.totalTime;
-      this.count = e.data.sum;
-      this.uiStatus = '完成';
-    };
-    this.workerInstance.postMessage({end: end});
-  }
-
-  testTwoWorkerTasks(workerCount: number): void {
-    const end: number = 100_000_000;
-    const workers: worker.ThreadWorker[] = [];
-    const results: ComputeResult[] = [];
-
-    // 根据实验分组创建对应数量的 Worker
-    for (let i = 0; i < workerCount; i++) {
-      workers.push(new worker.ThreadWorker('entry/ets/workers/ComputeWorker.ets'));
-    }
-    const startTime: number = Date.now();
-    const terminateWorkers = (): void => {
-      for (const currentWorker of workers) {
-        try {
-          currentWorker.terminate();
-        } catch (error) {
-          console.error(`终止 Worker 失败：${error}`);
-        }
-      }
-    };
-    const handleMessage = (event: MessageEvents): void => {
-      results.push(event.data as ComputeResult);
-
-      if (results.length === 2) {
-        this.showParallelResult(
-          workerCount === 1 ? '一个 Worker，两个任务' : '两个 Worker，两个任务',
-          Date.now() - startTime,
-          results[0],
-          results[1]
-        );
-
-        this.count = results[0].sum;
-        this.uiStatus = '完成';
-        terminateWorkers();
-      }
-    };
-    const handleError = (error: ErrorEvent): void => {
-      console.error(`Worker 异常：${error.message}`);
-      this.uiStatus = '失败';
-      terminateWorkers();
-    };
-
-    // 注册事件
-    for (const currentWorker of workers) {
-      currentWorker.onmessage = handleMessage;
-      currentWorker.onerror = handleError;
-    }
-    this.uiStatus = '计算中.....';
-    try {
-      workers[0].postMessage({ id: 1, end });
-      workers[workerCount - 1].postMessage({ id: 2, end });
+      this.activeWorker.terminate();
     } catch (error) {
-      console.error(`发送 Worker 消息失败：${error}`);
-      this.uiStatus = '失败';
-      terminateWorkers();
+      console.error(`终止 Worker 失败：${error}`);
+    }
+    this.activeWorker = null;
+  }
+
+  private executeWorkerTask(
+    currentWorker: worker.ThreadWorker
+  ): Promise<ComputeResult> {
+    return new Promise<ComputeResult>((resolve, reject) => {
+      currentWorker.onmessage = (event: MessageEvents): void => {
+        resolve(event.data as ComputeResult);
+      };
+      currentWorker.onerror = (error: ErrorEvent): void => {
+        reject(new Error(error.message));
+      };
+
+      try {
+        currentWorker.postMessage({ end: COMPUTE_END });
+      } catch (error) {
+        reject(new Error(`${error}`));
+      }
+    });
+  }
+
+  private createRecord(
+    round: number,
+    totalStartTime: number,
+    result: ComputeResult
+  ): RunRecord {
+    return {
+      round,
+      totalTime: Date.now() - totalStartTime,
+      computeTime: result.endTime - result.startTime
+    };
+  }
+
+  private formatRecords(title: string, records: RunRecord[]): string {
+    const lines: string[] = [title, '轮次 | 总耗时 | 计算耗时 | 额外开销'];
+    let laterTotal: number = 0;
+
+    for (const record of records) {
+      const overhead: number = Math.max(0, record.totalTime - record.computeTime);
+      lines.push(
+        `${record.round} | ${record.totalTime}ms | ${record.computeTime}ms | ${overhead}ms`
+      );
+      if (record.round > 1) {
+        laterTotal += record.totalTime;
+      }
+    }
+
+    if (records.length === TEST_ROUNDS) {
+      lines.push(`首次总耗时：${records[0].totalTime}ms`);
+      lines.push(`后续平均：${Math.round(laterTotal / (TEST_ROUNDS - 1))}ms`);
+    }
+    return lines.join('\n');
+  }
+
+  private updateProgress(title: string, records: RunRecord[]): void {
+    this.status = `执行中：${records.length}/${TEST_ROUNDS}`;
+    this.resultText = this.formatRecords(title, records);
+  }
+
+  async testColdWorker(): Promise<void> {
+    const title: string = '每轮重新创建 Worker';
+    const records: RunRecord[] = [];
+    this.isRunning = true;
+    this.status = '准备中';
+    this.resultText = title;
+
+    try {
+      for (let round = 1; round <= TEST_ROUNDS; round++) {
+        const totalStartTime: number = Date.now();
+        this.activeWorker = new worker.ThreadWorker(WORKER_PATH);
+        const result: ComputeResult = await this.executeWorkerTask(this.activeWorker);
+
+        records.push(this.createRecord(round, totalStartTime, result));
+        this.terminateActiveWorker();
+        this.updateProgress(title, records);
+      }
+      this.status = '完成';
+    } catch (error) {
+      this.status = '失败';
+      this.resultText += `\n错误：${error}`;
+    } finally {
+      this.terminateActiveWorker();
+      this.isRunning = false;
+    }
+  }
+
+  async testReusedWorker(): Promise<void> {
+    const title: string = '复用同一个 Worker';
+    const records: RunRecord[] = [];
+    this.isRunning = true;
+    this.status = '准备中';
+    this.resultText = title;
+
+    try {
+      for (let round = 1; round <= TEST_ROUNDS; round++) {
+        const totalStartTime: number = Date.now();
+        if (!this.activeWorker) {
+          this.activeWorker = new worker.ThreadWorker(WORKER_PATH);
+        }
+        const result: ComputeResult = await this.executeWorkerTask(this.activeWorker);
+
+        records.push(this.createRecord(round, totalStartTime, result));
+        this.updateProgress(title, records);
+      }
+      this.status = '完成';
+    } catch (error) {
+      this.status = '失败';
+      this.resultText += `\n错误：${error}`;
+    } finally {
+      this.terminateActiveWorker();
+      this.isRunning = false;
+    }
+  }
+
+  async testTaskPoolReuse(): Promise<void> {
+    const title: string = '连续执行 TaskPool 任务';
+    const records: RunRecord[] = [];
+    this.isRunning = true;
+    this.status = '准备中';
+    this.resultText = title;
+
+    try {
+      for (let round = 1; round <= TEST_ROUNDS; round++) {
+        const totalStartTime: number = Date.now();
+        const task: taskpool.Task = new taskpool.Task(
+          computeSumWithTiming,
+          COMPUTE_END
+        );
+        const result: ComputeResult = await taskpool.execute(task) as ComputeResult;
+
+        records.push(this.createRecord(round, totalStartTime, result));
+        this.updateProgress(title, records);
+      }
+      this.status = '完成';
+    } catch (error) {
+      this.status = '失败';
+      this.resultText += `\n错误：${error}`;
+    } finally {
+      this.isRunning = false;
     }
   }
 
   build() {
-    Column() {
-      Column({space: 20}) {
-        Text(`count = ${this.count}`)
-          .fontSize(24)
-          .fontWeight(FontWeight.Bold)
-        Text(`耗时 = ${this.totalTime}ms`)
-          .fontSize(20)
-        Text(`UI状态 = ${this.uiStatus}`)
-          .fontSize(20)
-          .fontColor(this.uiStatus === '计算中.....' ? Color.Red : Color.Green);
+    Column({ space: 16 }) {
+      Text('线程启动与复用实验')
+        .fontSize(24)
+        .fontWeight(FontWeight.Bold)
 
-        Text(`动画计数 = ${this.animValue}`)
-          .fontSize(16)
-          .fontColor(Color.Blue)
+      Text(`状态：${this.status}`)
+        .fontSize(18)
+        .fontColor(this.isRunning ? Color.Red : Color.Green)
 
-        Divider()
+      Button('Worker 每轮重新创建')
+        .width('100%')
+        .height(48)
+        .enabled(!this.isRunning)
+        .onClick(() => {
+          this.testColdWorker();
+        })
 
-        Button('Promise 计算')
-          .width('80%')
-          .height(50)
-          .onClick(() => {
-            this.testPromise();
-          })
-        Button('Promise 异步等待')
-          .width('80%')
-          .height(50)
-          .onClick(() => {
-            this.testPromiseAsyncWait();
-          })
-        Button('TaskPool 计算')
-          .width('80%')
-          .height(50)
-          .onClick(() => {
-            this.testTaskPool();
-          })
-        Button('Worker 计算')
-          .width('80%')
-          .height(50)
-          .onClick(() => {
-            this.testWorker();
-          })
+      Button('Worker 创建一次并复用')
+        .width('100%')
+        .height(48)
+        .enabled(!this.isRunning)
+        .onClick(() => {
+          this.testReusedWorker();
+        })
 
-        Text(this.experimentResult)
-          .fontSize(16)
+      Button('TaskPool 连续执行')
+        .width('100%')
+        .height(48)
+        .enabled(!this.isRunning)
+        .onClick(() => {
+          this.testTaskPoolReuse();
+        })
 
-        Button('两个 Promise')
-          .onClick(() => {
-            this.testTwoPromises();
-          })
-
-        Button('两个 TaskPool 任务')
-          .onClick(() => {
-            this.testTwoTaskPool();
-          })
-
-        Button('一个 Worker，两个任务')
-          .onClick(() => {
-            this.testTwoWorkerTasks(1);
-          })
-
-        Button('两个 Worker，两个任务')
-          .onClick(() => {
-            this.testTwoWorkerTasks(2);
-          })
-
-        Divider()
-
-        Button('测试 UI 是否响应')
-          .width('80%')
-          .height(50)
-          .backgroundColor(Color.Orange)
-          .onClick(() => {
-            console.info('UI 响应正常')
-          })
+      Scroll() {
+        Text(this.resultText)
+          .width('100%')
+          .fontSize(15)
+          .lineHeight(24)
       }
+      .width('100%')
+      .layoutWeight(1)
     }
     .width('100%')
     .height('100%')
-    .justifyContent(FlexAlign.Center)
+    .padding(20)
   }
 }

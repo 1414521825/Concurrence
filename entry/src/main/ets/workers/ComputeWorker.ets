@@ -1,10 +1,9 @@
 import { MessageEvents, ThreadWorkerGlobalScope, worker } from '@kit.ArkTS';
 
-// 创建通信点
+// 接收计算任务，并返回工作线程内的纯计算时间区间
 const workerPort: ThreadWorkerGlobalScope = worker.workerPort;
 
 workerPort.onmessage = (event: MessageEvents) => {
-  const id: number = event.data.id;
   const end: number = event.data.end;
   const startTime: number = Date.now();
 
@@ -16,10 +15,8 @@ workerPort.onmessage = (event: MessageEvents) => {
   const endTime: number = Date.now();
 
   workerPort.postMessage({
-    id,
     startTime,
     endTime,
-    sum,
-    totalTime: endTime - startTime
+    sum
   });
 };
