@@ -1,184 +1,215 @@
 import { ErrorEvent, MessageEvents, taskpool, worker } from '@kit.ArkTS';
-import { ComputeResult, computeSumWithTiming } from '../concurrent/ComputeTask';
+import { runTaskWithPossibleError } from '../concurrent/ErrorTask';
 
-const TEST_ROUNDS: number = 5;
-const COMPUTE_END: number = 100_000_000;
 const WORKER_PATH: string = 'entry/ets/workers/ComputeWorker.ets';
+const WORKER_TIMEOUT: number = 2000;
 
-interface RunRecord {
-  round: number;
-  totalTime: number;
-  computeTime: number;
+interface WorkerResponse {
+  type: string;
+  message: string;
 }
 
 @Entry
 @Component
 struct Index {
   @State status: string = '空闲';
-  @State resultText: string = '请选择一组实验';
+  @State resultText: string = '请选择一组异常实验';
   @State isRunning: boolean = false;
   private activeWorker: worker.ThreadWorker | null = null;
 
   aboutToDisappear(): void {
-    this.terminateActiveWorker();
+    if (this.activeWorker) {
+      this.terminateWorker(this.activeWorker);
+    }
   }
 
-  private terminateActiveWorker(): void {
-    if (!this.activeWorker) {
-      return;
-    }
-
+  private terminateWorker(currentWorker: worker.ThreadWorker): void {
     try {
-      this.activeWorker.terminate();
+      currentWorker.terminate();
     } catch (error) {
       console.error(`终止 Worker 失败：${error}`);
     }
-    this.activeWorker = null;
+
+    if (this.activeWorker === currentWorker) {
+      this.activeWorker = null;
+    }
   }
 
-  private executeWorkerTask(
-    currentWorker: worker.ThreadWorker
-  ): Promise<ComputeResult> {
-    return new Promise<ComputeResult>((resolve, reject) => {
-      currentWorker.onmessage = (event: MessageEvents): void => {
-        resolve(event.data as ComputeResult);
-      };
-      currentWorker.onerror = (error: ErrorEvent): void => {
-        reject(new Error(error.message));
+  private beginExperiment(title: string): void {
+    this.isRunning = true;
+    this.status = '执行中';
+    this.resultText = title;
+  }
+
+  private finishExperiment(lines: string[]): void {
+    this.resultText = lines.join('\n');
+    this.status = '完成';
+    this.isRunning = false;
+  }
+
+  async testPromiseErrors(): Promise<void> {
+    const lines: string[] = ['Promise 异常传播'];
+    this.beginExperiment(lines[0]);
+
+    await new Promise<void>(() => {
+      throw new Error('执行器中的异常');
+    })
+      .catch((error: Error) => {
+        lines.push(`1. catch 捕获执行器异常：${error.message}`);
+      })
+      .finally(() => {
+        lines.push('2. 执行器异常后的 finally 已执行');
+      });
+
+    await Promise.resolve(0)
+      .then(() => {
+        throw new Error('then 回调中的异常');
+      })
+      .catch((error: Error) => {
+        lines.push(`3. catch 捕获 then 异常：${error.message}`);
+      })
+      .finally(() => {
+        lines.push('4. then 异常后的 finally 已执行');
+      });
+
+    lines.push('5. Promise 异常链结束，页面仍可继续工作');
+    this.finishExperiment(lines);
+  }
+
+  async testTaskPoolErrors(): Promise<void> {
+    const lines: string[] = ['TaskPool 异常传播与恢复'];
+    this.beginExperiment(lines[0]);
+
+    try {
+      const failingTask: taskpool.Task = new taskpool.Task(
+        runTaskWithPossibleError,
+        true
+      );
+      await taskpool.execute(failingTask);
+      lines.push('1. 异常任务未按预期失败');
+    } catch (error) {
+      lines.push(`1. execute 被 reject：${error}`);
+    }
+
+    try {
+      const recoveryTask: taskpool.Task = new taskpool.Task(
+        runTaskWithPossibleError,
+        false
+      );
+      const result: string = await taskpool.execute(recoveryTask) as string;
+      lines.push(`2. 失败后再次提交：${result}`);
+      lines.push('3. TaskPool 在单个任务失败后仍可继续使用');
+    } catch (error) {
+      lines.push(`2. 恢复任务失败：${error}`);
+    }
+
+    this.finishExperiment(lines);
+  }
+
+  private observeUnhandledWorkerError(): Promise<string> {
+    return new Promise<string>((resolve) => {
+      const currentWorker = new worker.ThreadWorker(WORKER_PATH);
+      this.activeWorker = currentWorker;
+      let settled: boolean = false;
+      let timeoutId: number = -1;
+
+      const finish = (message: string): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timeoutId !== -1) {
+          clearTimeout(timeoutId);
+        }
+        this.terminateWorker(currentWorker);
+        resolve(message);
       };
 
+      currentWorker.onerror = (error: ErrorEvent): void => {
+        finish(`1. 宿主线程 onerror 收到：${error.message}`);
+      };
+
+      timeoutId = setTimeout(() => {
+        finish('1. 超时：宿主线程没有收到 Worker onerror');
+      }, WORKER_TIMEOUT);
+
       try {
-        currentWorker.postMessage({ end: COMPUTE_END });
+        currentWorker.postMessage({ action: 'throw' });
       } catch (error) {
-        reject(new Error(`${error}`));
+        finish(`1. 发送消息时发生异常：${error}`);
       }
     });
   }
 
-  private createRecord(
-    round: number,
-    totalStartTime: number,
-    result: ComputeResult
-  ): RunRecord {
-    return {
-      round,
-      totalTime: Date.now() - totalStartTime,
-      computeTime: result.endTime - result.startTime
-    };
-  }
+  private observeHandledWorkerRecovery(): Promise<string[]> {
+    return new Promise<string[]>((resolve) => {
+      const currentWorker = new worker.ThreadWorker(WORKER_PATH);
+      this.activeWorker = currentWorker;
+      const lines: string[] = [];
+      let settled: boolean = false;
+      let timeoutId: number = -1;
 
-  private formatRecords(title: string, records: RunRecord[]): string {
-    const lines: string[] = [title, '轮次 | 总耗时 | 计算耗时 | 额外开销'];
-    let laterTotal: number = 0;
-
-    for (const record of records) {
-      const overhead: number = Math.max(0, record.totalTime - record.computeTime);
-      lines.push(
-        `${record.round} | ${record.totalTime}ms | ${record.computeTime}ms | ${overhead}ms`
-      );
-      if (record.round > 1) {
-        laterTotal += record.totalTime;
-      }
-    }
-
-    if (records.length === TEST_ROUNDS) {
-      lines.push(`首次总耗时：${records[0].totalTime}ms`);
-      lines.push(`后续平均：${Math.round(laterTotal / (TEST_ROUNDS - 1))}ms`);
-    }
-    return lines.join('\n');
-  }
-
-  private updateProgress(title: string, records: RunRecord[]): void {
-    this.status = `执行中：${records.length}/${TEST_ROUNDS}`;
-    this.resultText = this.formatRecords(title, records);
-  }
-
-  async testColdWorker(): Promise<void> {
-    const title: string = '每轮重新创建 Worker';
-    const records: RunRecord[] = [];
-    this.isRunning = true;
-    this.status = '准备中';
-    this.resultText = title;
-
-    try {
-      for (let round = 1; round <= TEST_ROUNDS; round++) {
-        const totalStartTime: number = Date.now();
-        this.activeWorker = new worker.ThreadWorker(WORKER_PATH);
-        const result: ComputeResult = await this.executeWorkerTask(this.activeWorker);
-
-        records.push(this.createRecord(round, totalStartTime, result));
-        this.terminateActiveWorker();
-        this.updateProgress(title, records);
-      }
-      this.status = '完成';
-    } catch (error) {
-      this.status = '失败';
-      this.resultText += `\n错误：${error}`;
-    } finally {
-      this.terminateActiveWorker();
-      this.isRunning = false;
-    }
-  }
-
-  async testReusedWorker(): Promise<void> {
-    const title: string = '复用同一个 Worker';
-    const records: RunRecord[] = [];
-    this.isRunning = true;
-    this.status = '准备中';
-    this.resultText = title;
-
-    try {
-      for (let round = 1; round <= TEST_ROUNDS; round++) {
-        const totalStartTime: number = Date.now();
-        if (!this.activeWorker) {
-          this.activeWorker = new worker.ThreadWorker(WORKER_PATH);
+      const finish = (message: string): void => {
+        if (settled) {
+          return;
         }
-        const result: ComputeResult = await this.executeWorkerTask(this.activeWorker);
+        settled = true;
+        if (timeoutId !== -1) {
+          clearTimeout(timeoutId);
+        }
+        lines.push(message);
+        this.terminateWorker(currentWorker);
+        resolve(lines);
+      };
 
-        records.push(this.createRecord(round, totalStartTime, result));
-        this.updateProgress(title, records);
+      currentWorker.onmessage = (event: MessageEvents): void => {
+        const response: WorkerResponse = event.data as WorkerResponse;
+
+        if (response.type === 'handled-error') {
+          lines.push(`2. Worker 主动返回错误：${response.message}`);
+          try {
+            currentWorker.postMessage({ action: 'success' });
+          } catch (error) {
+            finish(`3. 发送恢复任务失败：${error}`);
+          }
+          return;
+        }
+
+        finish(`3. 同一个 Worker 继续执行：${response.message}`);
+      };
+
+      currentWorker.onerror = (error: ErrorEvent): void => {
+        finish(`Worker 内部捕获实验意外触发 onerror：${error.message}`);
+      };
+
+      timeoutId = setTimeout(() => {
+        finish('Worker 内部捕获实验超时');
+      }, WORKER_TIMEOUT);
+
+      try {
+        currentWorker.postMessage({ action: 'handled-error' });
+      } catch (error) {
+        finish(`发送内部捕获任务失败：${error}`);
       }
-      this.status = '完成';
-    } catch (error) {
-      this.status = '失败';
-      this.resultText += `\n错误：${error}`;
-    } finally {
-      this.terminateActiveWorker();
-      this.isRunning = false;
-    }
+    });
   }
 
-  async testTaskPoolReuse(): Promise<void> {
-    const title: string = '连续执行 TaskPool 任务';
-    const records: RunRecord[] = [];
-    this.isRunning = true;
-    this.status = '准备中';
-    this.resultText = title;
+  async testWorkerErrors(): Promise<void> {
+    const lines: string[] = ['Worker 异常通道与恢复'];
+    this.beginExperiment(lines[0]);
 
-    try {
-      for (let round = 1; round <= TEST_ROUNDS; round++) {
-        const totalStartTime: number = Date.now();
-        const task: taskpool.Task = new taskpool.Task(
-          computeSumWithTiming,
-          COMPUTE_END
-        );
-        const result: ComputeResult = await taskpool.execute(task) as ComputeResult;
-
-        records.push(this.createRecord(round, totalStartTime, result));
-        this.updateProgress(title, records);
-      }
-      this.status = '完成';
-    } catch (error) {
-      this.status = '失败';
-      this.resultText += `\n错误：${error}`;
-    } finally {
-      this.isRunning = false;
+    lines.push(await this.observeUnhandledWorkerError());
+    const recoveryLines: string[] = await this.observeHandledWorkerRecovery();
+    for (const line of recoveryLines) {
+      lines.push(line);
     }
+
+    this.finishExperiment(lines);
   }
 
   build() {
     Column({ space: 16 }) {
-      Text('线程启动与复用实验')
+      Text('异常传播与恢复实验')
         .fontSize(24)
         .fontWeight(FontWeight.Bold)
 
@@ -186,28 +217,28 @@ struct Index {
         .fontSize(18)
         .fontColor(this.isRunning ? Color.Red : Color.Green)
 
-      Button('Worker 每轮重新创建')
+      Button('Promise 异常链')
         .width('100%')
         .height(48)
         .enabled(!this.isRunning)
         .onClick(() => {
-          this.testColdWorker();
+          this.testPromiseErrors();
         })
 
-      Button('Worker 创建一次并复用')
+      Button('TaskPool 异常恢复')
         .width('100%')
         .height(48)
         .enabled(!this.isRunning)
         .onClick(() => {
-          this.testReusedWorker();
+          this.testTaskPoolErrors();
         })
 
-      Button('TaskPool 连续执行')
+      Button('Worker 异常通道')
         .width('100%')
         .height(48)
         .enabled(!this.isRunning)
         .onClick(() => {
-          this.testTaskPoolReuse();
+          this.testWorkerErrors();
         })
 
       Scroll() {

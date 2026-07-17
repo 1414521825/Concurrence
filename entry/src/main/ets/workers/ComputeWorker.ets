@@ -1,22 +1,28 @@
 import { MessageEvents, ThreadWorkerGlobalScope, worker } from '@kit.ArkTS';
 
-// 接收计算任务，并返回工作线程内的纯计算时间区间
 const workerPort: ThreadWorkerGlobalScope = worker.workerPort;
 
 workerPort.onmessage = (event: MessageEvents) => {
-  const end: number = event.data.end;
-  const startTime: number = Date.now();
+  const action: string = event.data.action;
 
-  let sum: number = 0;
-  for (let i = 0; i < end; i++) {
-    sum += i;
+  if (action === 'throw') {
+    throw new Error('Worker 未捕获异常');
   }
 
-  const endTime: number = Date.now();
+  if (action === 'handled-error') {
+    try {
+      throw new Error('Worker 内部异常');
+    } catch (error) {
+      workerPort.postMessage({
+        type: 'handled-error',
+        message: `${error}`
+      });
+    }
+    return;
+  }
 
   workerPort.postMessage({
-    startTime,
-    endTime,
-    sum
+    type: 'success',
+    message: 'Worker 恢复任务执行成功'
   });
 };
