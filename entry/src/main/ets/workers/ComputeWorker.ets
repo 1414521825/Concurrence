@@ -1,15 +1,25 @@
-import { MessageEvents, ThreadWorkerGlobalScope, worker } from '@kit.ArkTS'
+import { MessageEvents, ThreadWorkerGlobalScope, worker } from '@kit.ArkTS';
 
 // 创建通信点
 const workerPort: ThreadWorkerGlobalScope = worker.workerPort;
 
-workerPort.onmessage = (e: MessageEvents) => {
-  let end: number = e.data.end;
-  let startTime: number = Date.now();
+workerPort.onmessage = (event: MessageEvents) => {
+  const id: number = event.data.id;
+  const end: number = event.data.end;
+  const startTime: number = Date.now();
+
   let sum: number = 0;
-  for (let i = 0; i < end; i ++) {
+  for (let i = 0; i < end; i++) {
     sum += i;
   }
-  let totalTime: number = Date.now() - startTime;
-  workerPort.postMessage({sum: sum, totalTime: totalTime});
+
+  const endTime: number = Date.now();
+
+  workerPort.postMessage({
+    id,
+    startTime,
+    endTime,
+    sum,
+    totalTime: endTime - startTime
+  });
 };

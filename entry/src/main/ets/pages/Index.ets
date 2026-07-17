@@ -1,9 +1,14 @@
-import { MessageEvents, taskpool, worker } from '@kit.ArkTS';
-import { computeSum } from '../concurrent/ComputeTask';
+import { ErrorEvent, MessageEvents, taskpool, worker } from '@kit.ArkTS';
+import {
+  ComputeResult,
+  computeSum,
+  computeSumWithTiming
+} from '../concurrent/ComputeTask';
 
 @Entry
 @Component
 struct Index {
+  @State experimentResult: string = '';
   @State count: number = 0;
   @State totalTime: number = 0;
   @State uiStatus: string = '空闲';
@@ -29,6 +34,22 @@ struct Index {
     this.animTimer = setInterval(() => {
       this.animValue ++;
     }, 50);
+  }
+
+  showParallelResult(
+    name: string,
+    totalTime: number,
+    first: ComputeResult,
+    second: ComputeResult
+  ): void {
+    const overlap: number = Math.max(
+      0,
+      Math.min(first.endTime, second.endTime) -
+      Math.max(first.startTime, second.startTime)
+    );
+
+    this.experimentResult =
+      `${name}\n总耗时：${totalTime}ms\n任务重叠时间：${overlap}ms`;
   }
 
   testPromise() {
@@ -79,6 +100,28 @@ struct Index {
     console.info('4. testPromiseAsyncWait 函数结束');
   }
 
+  async testTwoPromises(): Promise<void> {
+    const end: number = 100_000_000;
+    const startTime: number = Date.now();
+
+    // Promise 执行器同步执行，因此第二个 Promise 要等第一个计算结束后才能创建
+    const firstPromise = new Promise<ComputeResult>((resolve) => {
+      resolve(computeSumWithTiming(1, end));
+    });
+    const secondPromise = new Promise<ComputeResult>((resolve) => {
+      resolve(computeSumWithTiming(2, end));
+    });
+    const first: ComputeResult = await firstPromise;
+    const second: ComputeResult = await secondPromise;
+
+    this.showParallelResult(
+      '两个 Promise',
+      Date.now() - startTime,
+      first,
+      second
+    );
+  }
+
   async testTaskPool() {
     this.uiStatus = '计算中.....';
     let end: number = 1000000000;
@@ -96,6 +139,27 @@ struct Index {
     }
   }
 
+  async testTwoTaskPool(): Promise<void> {
+    const end: number = 100_000_000;
+    const startTime: number = Date.now();
+
+    const firstTask: taskpool.Task = new taskpool.Task(computeSumWithTiming, 1, end);
+    const secondTask: taskpool.Task = new taskpool.Task(computeSumWithTiming, 2, end);
+
+    const firstPromise: Promise<Object> = taskpool.execute(firstTask);
+    const secondPromise: Promise<Object> = taskpool.execute(secondTask);
+
+    const first: ComputeResult = await firstPromise as ComputeResult;
+    const second: ComputeResult = await secondPromise as ComputeResult;
+
+    this.showParallelResult(
+      '两个 TaskPool 任务',
+      Date.now() - startTime,
+      first,
+      second
+    );
+  }
+
   testWorker() {
     this.uiStatus = '计算中.....';
     let end: number = 1000000000;
@@ -110,6 +174,63 @@ struct Index {
       this.uiStatus = '完成';
     };
     this.workerInstance.postMessage({end: end});
+  }
+
+  testTwoWorkerTasks(workerCount: number): void {
+    const end: number = 100_000_000;
+    const workers: worker.ThreadWorker[] = [];
+    const results: ComputeResult[] = [];
+
+    // 根据实验分组创建对应数量的 Worker
+    for (let i = 0; i < workerCount; i++) {
+      workers.push(new worker.ThreadWorker('entry/ets/workers/ComputeWorker.ets'));
+    }
+    const startTime: number = Date.now();
+    const terminateWorkers = (): void => {
+      for (const currentWorker of workers) {
+        try {
+          currentWorker.terminate();
+        } catch (error) {
+          console.error(`终止 Worker 失败：${error}`);
+        }
+      }
+    };
+    const handleMessage = (event: MessageEvents): void => {
+      results.push(event.data as ComputeResult);
+
+      if (results.length === 2) {
+        this.showParallelResult(
+          workerCount === 1 ? '一个 Worker，两个任务' : '两个 Worker，两个任务',
+          Date.now() - startTime,
+          results[0],
+          results[1]
+        );
+
+        this.count = results[0].sum;
+        this.uiStatus = '完成';
+        terminateWorkers();
+      }
+    };
+    const handleError = (error: ErrorEvent): void => {
+      console.error(`Worker 异常：${error.message}`);
+      this.uiStatus = '失败';
+      terminateWorkers();
+    };
+
+    // 注册事件
+    for (const currentWorker of workers) {
+      currentWorker.onmessage = handleMessage;
+      currentWorker.onerror = handleError;
+    }
+    this.uiStatus = '计算中.....';
+    try {
+      workers[0].postMessage({ id: 1, end });
+      workers[workerCount - 1].postMessage({ id: 2, end });
+    } catch (error) {
+      console.error(`发送 Worker 消息失败：${error}`);
+      this.uiStatus = '失败';
+      terminateWorkers();
+    }
   }
 
   build() {
@@ -153,6 +274,29 @@ struct Index {
           .height(50)
           .onClick(() => {
             this.testWorker();
+          })
+
+        Text(this.experimentResult)
+          .fontSize(16)
+
+        Button('两个 Promise')
+          .onClick(() => {
+            this.testTwoPromises();
+          })
+
+        Button('两个 TaskPool 任务')
+          .onClick(() => {
+            this.testTwoTaskPool();
+          })
+
+        Button('一个 Worker，两个任务')
+          .onClick(() => {
+            this.testTwoWorkerTasks(1);
+          })
+
+        Button('两个 Worker，两个任务')
+          .onClick(() => {
+            this.testTwoWorkerTasks(2);
           })
 
         Divider()
