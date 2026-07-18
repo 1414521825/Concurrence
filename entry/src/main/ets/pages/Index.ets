@@ -1,257 +1,243 @@
-import { ErrorEvent, MessageEvents, taskpool, worker } from '@kit.ArkTS';
-import { runTaskWithPossibleError } from '../concurrent/ErrorTask';
+import { taskpool } from '@kit.ArkTS';
+import { buildPreview, PreviewTaskResult } from '../concurrent/PreviewTask';
 
-const WORKER_PATH: string = 'entry/ets/workers/ComputeWorker.ets';
-const WORKER_TIMEOUT: number = 2000;
-
-interface WorkerResponse {
-  type: string;
-  message: string;
+enum ExperimentMode {
+  IgnoreOld,
+  CancelOld
 }
+
+const SWITCH_GAP: number = 100;
+const TASK_DURATION: number = 1200;
 
 @Entry
 @Component
 struct Index {
-  @State status: string = '空闲';
-  @State resultText: string = '请选择一组异常实验';
   @State isRunning: boolean = false;
-  private activeWorker: worker.ThreadWorker | null = null;
+  @State modeName: string = '请选择一种方案';
+  @State currentPreview: string = '—';
+  @State completedCount: number = 0;
+  @State canceledCount: number = 0;
+  @State discardedCount: number = 0;
+  @State failedCount: number = 0;
+  @State totalWorkMs: number = 0;
+  @State timelineText: string = '等待运行';
 
-  aboutToDisappear(): void {
-    if (this.activeWorker) {
-      this.terminateWorker(this.activeWorker);
-    }
+  private nextRequestId: number = 0;
+  private latestRequestId: number = 0;
+  private startedAt: number = 0;
+  private timeline: string[] = [];
+  private activeTask: taskpool.Task | null = null;
+  private activeRequestId: number = 0;
+  private cancelRequestedIds: number[] = [];
+  private canceledWorkMs: number[] = [];
+
+  private wait(delay: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      setTimeout(resolve, delay);
+    });
   }
 
-  private terminateWorker(currentWorker: worker.ThreadWorker): void {
-    try {
-      currentWorker.terminate();
-    } catch (error) {
-      console.error(`终止 Worker 失败：${error}`);
-    }
-
-    if (this.activeWorker === currentWorker) {
-      this.activeWorker = null;
-    }
+  private record(requestId: number, itemId: string, phase: string): void {
+    const elapsed: number = Date.now() - this.startedAt;
+    this.timeline.push(`${elapsed}ms  #${requestId} 图片${itemId}  ${phase}`);
+    this.timelineText = this.timeline.join('\n');
   }
 
-  private beginExperiment(title: string): void {
+  private reset(mode: ExperimentMode): void {
     this.isRunning = true;
-    this.status = '执行中';
-    this.resultText = title;
+    this.modeName = mode === ExperimentMode.IgnoreOld ? '只忽略旧结果' : '取消旧计算';
+    this.currentPreview = '—';
+    this.completedCount = 0;
+    this.canceledCount = 0;
+    this.discardedCount = 0;
+    this.failedCount = 0;
+    this.totalWorkMs = 0;
+    this.timeline = [];
+    this.timelineText = '';
+    this.nextRequestId = 0;
+    this.latestRequestId = 0;
+    this.activeTask = null;
+    this.activeRequestId = 0;
+    this.cancelRequestedIds = [];
+    this.canceledWorkMs = [0, 0, 0, 0];
+    this.startedAt = Date.now();
   }
 
-  private finishExperiment(lines: string[]): void {
-    this.resultText = lines.join('\n');
-    this.status = '完成';
-    this.isRunning = false;
-  }
-
-  async testPromiseErrors(): Promise<void> {
-    const lines: string[] = ['Promise 异常传播'];
-    this.beginExperiment(lines[0]);
-
-    await new Promise<void>(() => {
-      throw new Error('执行器中的异常');
-    })
-      .catch((error: Error) => {
-        lines.push(`1. catch 捕获执行器异常：${error.message}`);
-      })
-      .finally(() => {
-        lines.push('2. 执行器异常后的 finally 已执行');
-      });
-
-    await Promise.resolve(0)
-      .then(() => {
-        throw new Error('then 回调中的异常');
-      })
-      .catch((error: Error) => {
-        lines.push(`3. catch 捕获 then 异常：${error.message}`);
-      })
-      .finally(() => {
-        lines.push('4. then 异常后的 finally 已执行');
-      });
-
-    lines.push('5. Promise 异常链结束，页面仍可继续工作');
-    this.finishExperiment(lines);
-  }
-
-  async testTaskPoolErrors(): Promise<void> {
-    const lines: string[] = ['TaskPool 异常传播与恢复'];
-    this.beginExperiment(lines[0]);
-
+  private async observeTask(task: taskpool.Task, requestId: number,
+    itemId: string): Promise<void> {
     try {
-      const failingTask: taskpool.Task = new taskpool.Task(
-        runTaskWithPossibleError,
-        true
-      );
-      await taskpool.execute(failingTask);
-      lines.push('1. 异常任务未按预期失败');
-    } catch (error) {
-      lines.push(`1. execute 被 reject：${error}`);
-    }
+      const result: PreviewTaskResult = await taskpool.execute(task) as PreviewTaskResult;
+      this.completedCount++;
+      this.totalWorkMs += result.processedFor;
+      this.record(requestId, itemId, `完整执行 ${result.processedFor}ms`);
 
-    try {
-      const recoveryTask: taskpool.Task = new taskpool.Task(
-        runTaskWithPossibleError,
-        false
-      );
-      const result: string = await taskpool.execute(recoveryTask) as string;
-      lines.push(`2. 失败后再次提交：${result}`);
-      lines.push('3. TaskPool 在单个任务失败后仍可继续使用');
+      if (requestId === this.latestRequestId) {
+        this.currentPreview = itemId;
+        this.record(requestId, itemId, '应用结果');
+      } else {
+        this.discardedCount++;
+        this.record(requestId, itemId, '丢弃旧结果');
+      }
     } catch (error) {
-      lines.push(`2. 恢复任务失败：${error}`);
-    }
+      if (this.cancelRequestedIds.indexOf(requestId) >= 0) {
+        const processedFor: number = this.canceledWorkMs[requestId];
+        this.canceledCount++;
+        this.totalWorkMs += processedFor;
+        this.record(requestId, itemId, `取消生效，已计算 ${processedFor}ms`);
+        return;
+      }
 
-    this.finishExperiment(lines);
+      this.failedCount++;
+      this.record(requestId, itemId, `意外失败：${error}`);
+    }
   }
 
-  private observeUnhandledWorkerError(): Promise<string> {
-    return new Promise<string>((resolve) => {
-      const currentWorker = new worker.ThreadWorker(WORKER_PATH);
-      this.activeWorker = currentWorker;
-      let settled: boolean = false;
-      let timeoutId: number = -1;
-
-      const finish = (message: string): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (timeoutId !== -1) {
-          clearTimeout(timeoutId);
-        }
-        this.terminateWorker(currentWorker);
-        resolve(message);
-      };
-
-      currentWorker.onerror = (error: ErrorEvent): void => {
-        finish(`1. 宿主线程 onerror 收到：${error.message}`);
-      };
-
-      timeoutId = setTimeout(() => {
-        finish('1. 超时：宿主线程没有收到 Worker onerror');
-      }, WORKER_TIMEOUT);
-
-      try {
-        currentWorker.postMessage({ action: 'throw' });
-      } catch (error) {
-        finish(`1. 发送消息时发生异常：${error}`);
+  private launch(itemId: string): Promise<void> {
+    const requestId: number = ++this.nextRequestId;
+    this.latestRequestId = requestId;
+    const task: taskpool.Task = new taskpool.Task(
+      `preview-${itemId}`, buildPreview, itemId, TASK_DURATION);
+    task.onReceiveData((reportedItemId: string, processedFor: number) => {
+      if (reportedItemId === itemId) {
+        this.canceledWorkMs[requestId] = processedFor;
       }
     });
+    this.activeTask = task;
+    this.activeRequestId = requestId;
+    this.record(requestId, itemId, '开始计算');
+    return this.observeTask(task, requestId, itemId);
   }
 
-  private observeHandledWorkerRecovery(): Promise<string[]> {
-    return new Promise<string[]>((resolve) => {
-      const currentWorker = new worker.ThreadWorker(WORKER_PATH);
-      this.activeWorker = currentWorker;
-      const lines: string[] = [];
-      let settled: boolean = false;
-      let timeoutId: number = -1;
-
-      const finish = (message: string): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (timeoutId !== -1) {
-          clearTimeout(timeoutId);
-        }
-        lines.push(message);
-        this.terminateWorker(currentWorker);
-        resolve(lines);
-      };
-
-      currentWorker.onmessage = (event: MessageEvents): void => {
-        const response: WorkerResponse = event.data as WorkerResponse;
-
-        if (response.type === 'handled-error') {
-          lines.push(`2. Worker 主动返回错误：${response.message}`);
-          try {
-            currentWorker.postMessage({ action: 'success' });
-          } catch (error) {
-            finish(`3. 发送恢复任务失败：${error}`);
-          }
-          return;
-        }
-
-        finish(`3. 同一个 Worker 继续执行：${response.message}`);
-      };
-
-      currentWorker.onerror = (error: ErrorEvent): void => {
-        finish(`Worker 内部捕获实验意外触发 onerror：${error.message}`);
-      };
-
-      timeoutId = setTimeout(() => {
-        finish('Worker 内部捕获实验超时');
-      }, WORKER_TIMEOUT);
-
-      try {
-        currentWorker.postMessage({ action: 'handled-error' });
-      } catch (error) {
-        finish(`发送内部捕获任务失败：${error}`);
-      }
-    });
-  }
-
-  async testWorkerErrors(): Promise<void> {
-    const lines: string[] = ['Worker 异常通道与恢复'];
-    this.beginExperiment(lines[0]);
-
-    lines.push(await this.observeUnhandledWorkerError());
-    const recoveryLines: string[] = await this.observeHandledWorkerRecovery();
-    for (const line of recoveryLines) {
-      lines.push(line);
+  private cancelActive(): void {
+    if (this.activeTask === null) {
+      return;
     }
 
-    this.finishExperiment(lines);
+    const requestId: number = this.activeRequestId;
+    this.cancelRequestedIds.push(requestId);
+    this.record(requestId, String.fromCharCode(64 + requestId), '请求取消');
+    try {
+      taskpool.cancel(this.activeTask);
+    } catch (error) {
+      this.failedCount++;
+      this.record(requestId, String.fromCharCode(64 + requestId), `取消失败：${error}`);
+    }
+  }
+
+  private async runExperiment(mode: ExperimentMode): Promise<void> {
+    if (this.isRunning) {
+      return;
+    }
+
+    this.reset(mode);
+    try {
+      const taskA: Promise<void> = this.launch('A');
+      await this.wait(SWITCH_GAP);
+      if (mode === ExperimentMode.CancelOld) {
+        this.cancelActive();
+      }
+
+      const taskB: Promise<void> = this.launch('B');
+      await this.wait(SWITCH_GAP);
+      if (mode === ExperimentMode.CancelOld) {
+        this.cancelActive();
+      }
+
+      const taskC: Promise<void> = this.launch('C');
+      await Promise.all([taskA, taskB, taskC]);
+    } finally {
+      this.activeTask = null;
+      this.activeRequestId = 0;
+      this.isRunning = false;
+    }
   }
 
   build() {
-    Column({ space: 16 }) {
-      Text('异常传播与恢复实验')
-        .fontSize(24)
-        .fontWeight(FontWeight.Bold)
+    Column({ space: 14 }) {
+      Column({ space: 4 }) {
+        Text('快速切图：取消旧计算')
+          .fontSize(25)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#17233D')
+        Text('图片 A → B → C，每次间隔 100ms')
+          .fontSize(14)
+          .fontColor('#6B778C')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
 
-      Text(`状态：${this.status}`)
-        .fontSize(18)
-        .fontColor(this.isRunning ? Color.Red : Color.Green)
+      Row({ space: 10 }) {
+        Button('只忽略旧结果')
+          .layoutWeight(1)
+          .height(46)
+          .enabled(!this.isRunning)
+          .backgroundColor('#E5484D')
+          .onClick(() => {
+            this.runExperiment(ExperimentMode.IgnoreOld);
+          })
+        Button('取消旧计算')
+          .layoutWeight(1)
+          .height(46)
+          .enabled(!this.isRunning)
+          .backgroundColor('#1677FF')
+          .onClick(() => {
+            this.runExperiment(ExperimentMode.CancelOld);
+          })
+      }
+      .width('100%')
 
-      Button('Promise 异常链')
+      Text(this.isRunning ? `${this.modeName}运行中…` : this.modeName)
         .width('100%')
-        .height(48)
-        .enabled(!this.isRunning)
-        .onClick(() => {
-          this.testPromiseErrors();
-        })
+        .fontSize(14)
+        .fontColor(this.isRunning ? '#1677FF' : '#6B778C')
 
-      Button('TaskPool 异常恢复')
-        .width('100%')
-        .height(48)
-        .enabled(!this.isRunning)
-        .onClick(() => {
-          this.testTaskPoolErrors();
-        })
-
-      Button('Worker 异常通道')
-        .width('100%')
-        .height(48)
-        .enabled(!this.isRunning)
-        .onClick(() => {
-          this.testWorkerErrors();
-        })
-
-      Scroll() {
-        Text(this.resultText)
+      Column({ space: 8 }) {
+        Text('实验结果')
+          .width('100%')
+          .fontSize(17)
+          .fontWeight(FontWeight.Medium)
+        Text(`当前预览：图片 ${this.currentPreview}`)
+          .width('100%')
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#17233D')
+        Text(`完整执行：${this.completedCount}    提前取消：${this.canceledCount}\n` +
+          `丢弃结果：${this.discardedCount}    意外失败：${this.failedCount}\n` +
+          `累计计算：${this.totalWorkMs}ms`)
           .width('100%')
           .fontSize(15)
           .lineHeight(24)
+          .fontColor('#344563')
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor(Color.White)
+      .borderRadius(12)
+
+      Column({ space: 8 }) {
+        Text('事件时间线')
+          .width('100%')
+          .fontSize(17)
+          .fontWeight(FontWeight.Medium)
+        Scroll() {
+          Text(this.timelineText)
+            .width('100%')
+            .fontSize(14)
+            .lineHeight(23)
+            .fontColor('#344563')
+        }
+        .width('100%')
+        .layoutWeight(1)
       }
       .width('100%')
       .layoutWeight(1)
+      .padding(16)
+      .backgroundColor(Color.White)
+      .borderRadius(12)
     }
     .width('100%')
     .height('100%')
     .padding(20)
+    .backgroundColor('#F4F6FA')
   }
 }
